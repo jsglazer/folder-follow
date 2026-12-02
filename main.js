@@ -189,24 +189,29 @@ var ExplorerAdapter = class {
     return (_b = (_a = this.getView()) == null ? void 0 : _a.fileItems) != null ? _b : null;
   }
   /**
-   * Returns every folder path currently known to the explorer. Leaf-file items
-   * also expose `setCollapsed`, so we classify an item as a folder only when
-   * another item's path is nested under it (`path + "/"`). The vault root "/"
-   * is excluded — it is never collapsed.
+   * Returns every folder path currently known to the explorer, in O(n). Leaf-file
+   * items also expose `setCollapsed`, so `setCollapsed` alone cannot classify.
+   * An item is a folder when its `file` carries a `children` array (the shape of
+   * a `TFolder`, checked structurally so this module needs no runtime import of
+   * `obsidian`), or when it is the parent path of another known item. The vault root
+   * "/" is excluded — it is never collapsed.
    */
   getFolderPaths() {
+    var _a;
     const items = this.getFileItems();
     if (!items) return [];
-    const paths = Object.keys(items);
-    const folders = [];
-    for (const path of paths) {
-      if (path === "/" || path === "") continue;
-      const prefix = `${path}/`;
-      if (paths.some((other) => other !== path && other.startsWith(prefix))) {
-        folders.push(path);
+    const folders = /* @__PURE__ */ new Set();
+    for (const [path, item] of Object.entries(items)) {
+      if (Array.isArray((_a = item == null ? void 0 : item.file) == null ? void 0 : _a.children)) folders.add(path);
+      const slash = path.lastIndexOf("/");
+      if (slash > 0) {
+        const parent = path.slice(0, slash);
+        if (parent in items) folders.add(parent);
       }
     }
-    return folders;
+    folders.delete("/");
+    folders.delete("");
+    return [...folders];
   }
   /**
    * Apply expand/collapse actions via `setCollapsed`. A state change is issued
@@ -237,6 +242,17 @@ var ExplorerAdapter = class {
     var _a, _b, _c;
     const item = (_a = this.getFileItems()) == null ? void 0 : _a[path];
     return (_c = (_b = item == null ? void 0 : item.el) != null ? _b : item == null ? void 0 : item.selfEl) != null ? _c : null;
+  }
+  /**
+   * The title-row element (`.nav-file-title` / `.nav-folder-title`) that
+   * `styles.css` targets. Prefer `selfEl`: classes on the `el` wrapper never
+   * match the title selectors, and on a folder they would also bleed into
+   * every child row. Falls back to `el` only if `selfEl` is missing.
+   */
+  getRowEl(path) {
+    var _a, _b, _c;
+    const item = (_a = this.getFileItems()) == null ? void 0 : _a[path];
+    return (_c = (_b = item == null ? void 0 : item.selfEl) != null ? _b : item == null ? void 0 : item.el) != null ? _c : null;
   }
   /**
    * Read the metrics needed for centering. Returns `null` if the active row,
@@ -291,14 +307,13 @@ var ExplorerAdapter = class {
    * inline styles are written here — only class toggles.
    */
   applyHighlightClasses(activePath, ancestorFolders) {
-    var _a, _b, _c;
     this.clearHighlightClasses();
     const items = this.getFileItems();
     if (!items) return;
-    const activeEl = this.getItemEl(activePath);
+    const activeEl = this.getRowEl(activePath);
     if (activeEl) activeEl.addClass(CSS_CLASS.activeFile);
     for (const folder of ancestorFolders) {
-      const el = (_c = (_a = items[folder]) == null ? void 0 : _a.el) != null ? _c : (_b = items[folder]) == null ? void 0 : _b.selfEl;
+      const el = this.getRowEl(folder);
       if (el) el.addClass(CSS_CLASS.hierarchy);
     }
   }
@@ -315,18 +330,36 @@ var ExplorerAdapter = class {
 
 // src/settingsTab.ts
 var import_obsidian = require("obsidian");
+var TEXT_SAVE_DELAY_MS = 500;
 var FolderFollowSettingTab = class extends import_obsidian.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
     this.plugin = plugin;
+    /**
+     * Free-text fields fire `onChange` on every keystroke. The in-memory setting
+     * updates immediately, but the disk write is coalesced through this
+     * debouncer (and flushed in `hide()`), so typing does not rewrite
+     * `data.json` once per character.
+     */
+    this.queueTextSave = (0, import_obsidian.debounce)(
+      () => {
+        void this.plugin.saveSettings();
+      },
+      TEXT_SAVE_DELAY_MS,
+      true
+    );
+  }
+  /** Flush any pending text save when the settings tab closes. */
+  hide() {
+    this.queueTextSave.run();
   }
   display() {
     const { containerEl } = this;
     containerEl.empty();
     const s = this.plugin.settings;
     new import_obsidian.Setting(containerEl).setName("Enable folder-follow").setDesc("Master switch. Turns off all follow behavior without disabling the plugin.").addToggle(
-      (t) => t.setValue(s.enabled).onChange(async () => {
-        await this.plugin.toggleEnabled();
+      (t) => t.setValue(s.enabled).onChange(async (v) => {
+        await this.plugin.setEnabled(v);
       })
     );
     new import_obsidian.Setting(containerEl).setName("Auto-collapse").setHeading();
@@ -347,17 +380,17 @@ var FolderFollowSettingTab = class extends import_obsidian.PluginSettingTab {
     new import_obsidian.Setting(containerEl).setName("Excluded folders").setDesc(
       "One path per line. These folders (and their subfolders) are never auto-collapsed."
     ).addTextArea(
-      (t) => t.setPlaceholder("Templates\nDaily/Archive").setValue(s.excludedFolders.join("\n")).onChange(async (v) => {
+      (t) => t.setPlaceholder("Templates\nDaily/Archive").setValue(s.excludedFolders.join("\n")).onChange((v) => {
         s.excludedFolders = v.split("\n").map((line) => line.trim().replace(/\/+$/, "")).filter((line) => line.length > 0);
-        await this.plugin.saveSettings();
+        this.queueTextSave();
       })
     );
-    new import_obsidian.Setting(containerEl).setName("Debounce (ms)").setDesc("Coalesce rapid note switches to avoid explorer thrashing.").addText(
-      (t) => t.setValue(String(s.debounceMs)).onChange(async (v) => {
+    new import_obsidian.Setting(containerEl).setName("Debounce (ms)").setDesc("Coalesce rapid note switches to avoid explorer thrashing. Takes effect as soon as it is saved \u2014 no reload needed.").addText(
+      (t) => t.setValue(String(s.debounceMs)).onChange((v) => {
         const n = Number(v);
         if (Number.isFinite(n)) {
           s.debounceMs = Math.min(Math.max(Math.round(n), 0), 2e3);
-          await this.plugin.saveSettings();
+          this.queueTextSave();
         }
       })
     );
@@ -420,17 +453,24 @@ var FolderFollowPlugin = class extends import_obsidian2.Plugin {
     super(...arguments);
     this.settings = DEFAULT_SETTINGS;
     this.previousFilePath = null;
+    this.handleSwitch = null;
+    /** The debounce interval `handleSwitch` was built with. */
+    this.handleSwitchMs = -1;
+    /** Pending centering frame, so `onunload` can cancel it. */
+    this.pendingFrame = null;
+    /** Set in `onunload`; every deferred callback checks it before touching the DOM. */
+    this.unloaded = false;
   }
   async onload() {
+    this.unloaded = false;
     await this.loadSettings();
     this.adapter = new ExplorerAdapter(this.app);
-    this.handleSwitch = (0, import_obsidian2.debounce)(
-      (file) => this.onActiveFileChanged(file),
-      this.settings.debounceMs,
-      false
-    );
+    this.rebuildDebouncer();
     this.registerEvent(
-      this.app.workspace.on("file-open", (file) => this.handleSwitch(file))
+      this.app.workspace.on("file-open", (file) => {
+        var _a;
+        return (_a = this.handleSwitch) == null ? void 0 : _a.call(this, file);
+      })
     );
     this.addSettingTab(new FolderFollowSettingTab(this.app, this));
     this.addCommand({
@@ -441,13 +481,39 @@ var FolderFollowPlugin = class extends import_obsidian2.Plugin {
     this.app.workspace.onLayoutReady(() => this.applyStyling());
   }
   onunload() {
-    var _a, _b, _c;
-    (_a = this.adapter) == null ? void 0 : _a.clearHighlightClasses();
-    (_b = this.adapter) == null ? void 0 : _b.clearCssVariables(Object.values(CSS_VARS));
-    (_c = this.adapter) == null ? void 0 : _c.setFeatureFlags(false, false);
+    var _a, _b, _c, _d;
+    this.unloaded = true;
+    (_a = this.handleSwitch) == null ? void 0 : _a.cancel();
+    this.handleSwitch = null;
+    if (this.pendingFrame !== null) {
+      cancelAnimationFrame(this.pendingFrame);
+      this.pendingFrame = null;
+    }
+    (_b = this.adapter) == null ? void 0 : _b.clearHighlightClasses();
+    (_c = this.adapter) == null ? void 0 : _c.clearCssVariables(Object.values(CSS_VARS));
+    (_d = this.adapter) == null ? void 0 : _d.setFeatureFlags(false, false);
+  }
+  /**
+   * (Re)build the note-switch debouncer so it uses the current `debounceMs`.
+   * Obsidian's `debounce` fixes its timeout at creation, so a changed setting
+   * needs a fresh debouncer; the old one is cancelled so a switch queued under
+   * the old interval cannot fire late. No-op when the interval is unchanged.
+   */
+  rebuildDebouncer() {
+    var _a;
+    const ms = this.settings.debounceMs;
+    if (this.handleSwitch && ms === this.handleSwitchMs) return;
+    (_a = this.handleSwitch) == null ? void 0 : _a.cancel();
+    this.handleSwitch = (0, import_obsidian2.debounce)(
+      (file) => this.onActiveFileChanged(file),
+      ms,
+      false
+    );
+    this.handleSwitchMs = ms;
   }
   /** Core note-switch handler. Pure decisions in, adapter effects out. */
   onActiveFileChanged(file) {
+    if (this.unloaded) return;
     if (!this.settings.enabled) return;
     if (!file) return;
     const activePath = file.path;
@@ -464,7 +530,12 @@ var FolderFollowPlugin = class extends import_obsidian2.Plugin {
     const ancestors = getAncestorFolders(activePath);
     this.adapter.applyHighlightClasses(activePath, ancestors);
     if (this.settings.centerActiveFile) {
-      requestAnimationFrame(() => this.centerActiveFile(activePath));
+      if (this.pendingFrame !== null) cancelAnimationFrame(this.pendingFrame);
+      this.pendingFrame = requestAnimationFrame(() => {
+        this.pendingFrame = null;
+        if (this.unloaded) return;
+        this.centerActiveFile(activePath);
+      });
     }
     this.previousFilePath = activePath;
   }
@@ -484,9 +555,19 @@ var FolderFollowPlugin = class extends import_obsidian2.Plugin {
       this.settings.enabled && this.settings.enableHierarchyHighlight
     );
   }
-  /** Command + settings-tab entry point: flip the master switch and reset visual state. */
+  /** Command entry point: flip the master switch. */
   async toggleEnabled() {
-    this.settings.enabled = !this.settings.enabled;
+    await this.setEnabled(!this.settings.enabled);
+  }
+  /**
+   * Set the master switch to an explicit value and reset visual state. The
+   * settings toggle passes its own value here rather than flipping, so the UI
+   * and the stored setting can never drift apart (e.g. when the command fired
+   * while the settings tab was open). No-op when already in that state.
+   */
+  async setEnabled(enabled) {
+    if (this.settings.enabled === enabled) return;
+    this.settings.enabled = enabled;
     await this.saveSettings();
     if (!this.settings.enabled) {
       this.adapter.clearHighlightClasses();
@@ -501,6 +582,8 @@ var FolderFollowPlugin = class extends import_obsidian2.Plugin {
   /** Persist settings. Reachable only from the settings tab — never on switch. */
   async saveSettings() {
     await this.saveData(this.settings);
+    if (this.unloaded) return;
+    this.rebuildDebouncer();
     this.applyStyling();
   }
 };

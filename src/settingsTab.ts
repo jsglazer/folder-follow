@@ -4,16 +4,38 @@
  * never during a note switch.
  */
 
-import { App, PluginSettingTab, Setting } from "obsidian";
+import { App, debounce, PluginSettingTab, Setting } from "obsidian";
 import { SCROLL_OFFSET_MAX, SCROLL_OFFSET_MIN } from "./core/settings";
 import type FolderFollowPlugin from "./main";
 
+/** Quiet period before a typed text value is written to `data.json`. */
+export const TEXT_SAVE_DELAY_MS = 500;
+
 export class FolderFollowSettingTab extends PluginSettingTab {
+	/**
+	 * Free-text fields fire `onChange` on every keystroke. The in-memory setting
+	 * updates immediately, but the disk write is coalesced through this
+	 * debouncer (and flushed in `hide()`), so typing does not rewrite
+	 * `data.json` once per character.
+	 */
+	private readonly queueTextSave = debounce(
+		() => {
+			void this.plugin.saveSettings();
+		},
+		TEXT_SAVE_DELAY_MS,
+		true,
+	);
+
 	constructor(
 		app: App,
 		private readonly plugin: FolderFollowPlugin,
 	) {
 		super(app, plugin);
+	}
+
+	/** Flush any pending text save when the settings tab closes. */
+	hide(): void {
+		this.queueTextSave.run();
 	}
 
 	display(): void {
@@ -25,8 +47,8 @@ export class FolderFollowSettingTab extends PluginSettingTab {
 			.setName("Enable folder-follow")
 			.setDesc("Master switch. Turns off all follow behavior without disabling the plugin.")
 			.addToggle((t) =>
-				t.setValue(s.enabled).onChange(async () => {
-					await this.plugin.toggleEnabled();
+				t.setValue(s.enabled).onChange(async (v) => {
+					await this.plugin.setEnabled(v);
 				}),
 			);
 
@@ -67,24 +89,24 @@ export class FolderFollowSettingTab extends PluginSettingTab {
 				t
 					.setPlaceholder("Templates\nDaily/Archive")
 					.setValue(s.excludedFolders.join("\n"))
-					.onChange(async (v) => {
+					.onChange((v) => {
 						s.excludedFolders = v
 							.split("\n")
 							.map((line) => line.trim().replace(/\/+$/, ""))
 							.filter((line) => line.length > 0);
-						await this.plugin.saveSettings();
+						this.queueTextSave();
 					}),
 			);
 
 		new Setting(containerEl)
 			.setName("Debounce (ms)")
-			.setDesc("Coalesce rapid note switches to avoid explorer thrashing.")
+			.setDesc("Coalesce rapid note switches to avoid explorer thrashing. Takes effect as soon as it is saved — no reload needed.")
 			.addText((t) =>
-				t.setValue(String(s.debounceMs)).onChange(async (v) => {
+				t.setValue(String(s.debounceMs)).onChange((v) => {
 					const n = Number(v);
 					if (Number.isFinite(n)) {
 						s.debounceMs = Math.min(Math.max(Math.round(n), 0), 2000);
-						await this.plugin.saveSettings();
+						this.queueTextSave();
 					}
 				}),
 			);

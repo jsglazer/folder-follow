@@ -8,7 +8,7 @@
  * settings tab in response to user input.
  */
 
-import { Notice, Plugin, debounce, TFile } from "obsidian";
+import { Debouncer, Notice, Plugin, debounce, TFile } from "obsidian";
 import { computeExplorerActions, getAncestorFolders } from "./core/paths";
 import { computeCenteredScrollTop } from "./core/scroll";
 import {
@@ -25,20 +25,23 @@ export default class FolderFollowPlugin extends Plugin {
 	settings: FolderFollowSettings = DEFAULT_SETTINGS;
 	private adapter!: ExplorerAdapter;
 	private previousFilePath: string | null = null;
-	private handleSwitch!: (file: TFile | null) => void;
+	private handleSwitch: Debouncer<[TFile | null], void> | null = null;
+	/** The debounce interval `handleSwitch` was built with. */
+	private handleSwitchMs = -1;
+	/** Pending centering frame, so `onunload` can cancel it. */
+	private pendingFrame: number | null = null;
+	/** Set in `onunload`; every deferred callback checks it before touching the DOM. */
+	private unloaded = false;
 
 	async onload(): Promise<void> {
+		this.unloaded = false;
 		await this.loadSettings();
 		this.adapter = new ExplorerAdapter(this.app);
 
-		this.handleSwitch = debounce(
-			(file: TFile | null) => this.onActiveFileChanged(file),
-			this.settings.debounceMs,
-			false,
-		);
+		this.rebuildDebouncer();
 
 		this.registerEvent(
-			this.app.workspace.on("file-open", (file) => this.handleSwitch(file)),
+			this.app.workspace.on("file-open", (file) => this.handleSwitch?.(file)),
 		);
 
 		this.addSettingTab(new FolderFollowSettingTab(this.app, this));
@@ -54,13 +57,39 @@ export default class FolderFollowPlugin extends Plugin {
 	}
 
 	onunload(): void {
+		this.unloaded = true;
+		this.handleSwitch?.cancel();
+		this.handleSwitch = null;
+		if (this.pendingFrame !== null) {
+			cancelAnimationFrame(this.pendingFrame);
+			this.pendingFrame = null;
+		}
 		this.adapter?.clearHighlightClasses();
 		this.adapter?.clearCssVariables(Object.values(CSS_VARS));
 		this.adapter?.setFeatureFlags(false, false);
 	}
 
+	/**
+	 * (Re)build the note-switch debouncer so it uses the current `debounceMs`.
+	 * Obsidian's `debounce` fixes its timeout at creation, so a changed setting
+	 * needs a fresh debouncer; the old one is cancelled so a switch queued under
+	 * the old interval cannot fire late. No-op when the interval is unchanged.
+	 */
+	rebuildDebouncer(): void {
+		const ms = this.settings.debounceMs;
+		if (this.handleSwitch && ms === this.handleSwitchMs) return;
+		this.handleSwitch?.cancel();
+		this.handleSwitch = debounce(
+			(file: TFile | null) => this.onActiveFileChanged(file),
+			ms,
+			false,
+		);
+		this.handleSwitchMs = ms;
+	}
+
 	/** Core note-switch handler. Pure decisions in, adapter effects out. */
 	private onActiveFileChanged(file: TFile | null): void {
+		if (this.unloaded) return;
 		if (!this.settings.enabled) return;
 		if (!file) return;
 		const activePath = file.path;
@@ -83,7 +112,12 @@ export default class FolderFollowPlugin extends Plugin {
 			// The virtualized list does not paint expanded children synchronously;
 			// defer the measure-and-scroll one frame so rows exist before we read
 			// their geometry.
-			requestAnimationFrame(() => this.centerActiveFile(activePath));
+			if (this.pendingFrame !== null) cancelAnimationFrame(this.pendingFrame);
+			this.pendingFrame = requestAnimationFrame(() => {
+				this.pendingFrame = null;
+				if (this.unloaded) return;
+				this.centerActiveFile(activePath);
+			});
 		}
 
 		this.previousFilePath = activePath;
@@ -107,9 +141,20 @@ export default class FolderFollowPlugin extends Plugin {
 		);
 	}
 
-	/** Command + settings-tab entry point: flip the master switch and reset visual state. */
+	/** Command entry point: flip the master switch. */
 	async toggleEnabled(): Promise<void> {
-		this.settings.enabled = !this.settings.enabled;
+		await this.setEnabled(!this.settings.enabled);
+	}
+
+	/**
+	 * Set the master switch to an explicit value and reset visual state. The
+	 * settings toggle passes its own value here rather than flipping, so the UI
+	 * and the stored setting can never drift apart (e.g. when the command fired
+	 * while the settings tab was open). No-op when already in that state.
+	 */
+	async setEnabled(enabled: boolean): Promise<void> {
+		if (this.settings.enabled === enabled) return;
+		this.settings.enabled = enabled;
 		await this.saveSettings();
 
 		if (!this.settings.enabled) {
@@ -128,6 +173,8 @@ export default class FolderFollowPlugin extends Plugin {
 	/** Persist settings. Reachable only from the settings tab — never on switch. */
 	async saveSettings(): Promise<void> {
 		await this.saveData(this.settings);
+		if (this.unloaded) return;
+		this.rebuildDebouncer();
 		this.applyStyling();
 	}
 }
